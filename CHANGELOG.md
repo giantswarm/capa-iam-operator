@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Delete the legacy `control-plane-<cluster>` and `nodes-<pool>-<cluster>` roles, with their instance profiles and policies, that the operator created before release v34. A role is only deleted if it is tagged as owned by the operator and by its cluster, no machine template or pool references it, its cluster (if it still exists) is on v34 or newer, and AWS reports it unused for at least `--legacy-role-min-unused-age` (default 30 days). The chart value `legacyRoleCleanup` (`dry-run` by default, `delete` or `off`) controls whether roles are only logged or deleted.
+- Delete the IAM roles earlier versions created, with their instance profiles and policies: the node roles (`control-plane-<cluster>`, `nodes-<pool>-<cluster>`, bastion) and the app IRSA roles (`<cluster>-Route53Manager-Role`, `-irsa-role`, `-CertManager-Role`, `-ALBController-Role`, `-ebs-csi-driver-role`, `-efs-csi-driver-role`, `-cluster-autoscaler-role`). A role is only deleted if it is tagged as owned by the operator and by its cluster, no machine template or pool references it, AWS reports it unused for at least `--role-min-unused-age` (default 30 days), and, if its cluster still exists, the cluster is on a release that no longer used the role and the Crossplane replacement role is Ready. The chart value `roleCleanup` (`dry-run` by default, `delete` or `off`) controls whether roles are only logged or deleted. See `docs/role-cleanup.md`.
 
 ### Changed
 

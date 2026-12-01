@@ -15,25 +15,28 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	capa "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
 	capi "sigs.k8s.io/cluster-api/api/v1beta1"
 
 	"github.com/giantswarm/capa-iam-operator/v3/controllers"
 )
 
-var _ = Describe("LegacyRoleCleaner", func() {
+var _ = Describe("RoleCleaner", func() {
+	const accountID = "123456789012"
+
 	var (
 		ctx       context.Context
 		namespace string
 		now       time.Time
-		// cluster is the name of a cluster whose legacy roles are in the
-		// fake account. It is unique per spec, because envtest objects of
-		// other specs are visible to the cleaner too.
+		// cluster is the name of a cluster whose roles are in the fake
+		// account. It is unique per spec, because envtest objects of other
+		// specs are visible to the cleaner too.
 		cluster  string
 		roleARN  string
 		account  *fakeIAM
 		accounts map[string]*fakeIAM
-		cleaner  *controllers.LegacyRoleCleaner
+		cleaner  *controllers.RoleCleaner
 	)
 
 	SetupNamespaceBeforeAfterEach(&namespace)
@@ -42,11 +45,11 @@ var _ = Describe("LegacyRoleCleaner", func() {
 		ctx = context.Background()
 		now = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 		cluster = "c" + uuid.NewString()[:8]
-		roleARN = fmt.Sprintf("arn:aws:iam::123456789012:role/%s-identity", cluster)
+		roleARN = fmt.Sprintf("arn:aws:iam::%s:role/%s-identity", accountID, cluster)
 		account = newFakeIAM()
 		accounts = map[string]*fakeIAM{roleARN: account}
 
-		cleaner = &controllers.LegacyRoleCleaner{
+		cleaner = &controllers.RoleCleaner{
 			Reader: k8sClient,
 			IAMClientFactory: func(_ context.Context, arn, _ string) (controllers.IAMAPI, error) {
 				if a, ok := accounts[arn]; ok {
@@ -55,13 +58,13 @@ var _ = Describe("LegacyRoleCleaner", func() {
 				// Accounts of other specs' objects: empty.
 				return newFakeIAM(), nil
 			},
-			Mode:         controllers.LegacyRoleCleanupDelete,
+			Mode:         controllers.RoleCleanupDelete,
 			MinUnusedAge: 30 * 24 * time.Hour,
 			Now:          func() time.Time { return now },
 		}
 
-		// An AWSCluster using the account, so the cleaner looks into it. Its
-		// Cluster is created by the specs that need it.
+		// An AWSCluster using the account, so the cleaner looks into it. The
+		// Cluster objects are created by the specs that need them.
 		identity := &capa.AWSClusterRoleIdentity{
 			ObjectMeta: metav1.ObjectMeta{Name: cluster},
 			Spec: capa.AWSClusterRoleIdentitySpec{
@@ -97,6 +100,14 @@ var _ = Describe("LegacyRoleCleaner", func() {
 		}
 	}
 
+	// addUnusedRole adds a role owned by the operator for clusterName that
+	// was last used 200 days ago.
+	addUnusedRole := func(name, clusterName string) {
+		account.addRole(name, ownedTags(clusterName), daysAgo(400), daysAgo(200))
+	}
+
+	id := func(role string) string { return accountID + "/" + role }
+
 	createCluster := func(name, release string) {
 		c := &capi.Cluster{ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -106,108 +117,207 @@ var _ = Describe("LegacyRoleCleaner", func() {
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 	}
 
-	It("deletes unused legacy roles of a deleted cluster with their instance profiles and policies", func() {
-		cp := "control-plane-" + cluster
-		nodes := "nodes-pool0-" + cluster
-		account.addRole(cp, ownedTags(cluster), daysAgo(400), daysAgo(200))
-		account.addRole(nodes, ownedTags(cluster), daysAgo(400), nil)
-		account.instanceProfiles[cp] = []string{cp}
-		account.instanceProfiles[nodes] = []string{nodes}
-		account.attached[cp] = []string{"arn:aws:iam::aws:policy/Managed"}
-		account.inline[nodes] = []string{"nodes-policy"}
-
-		result, err := cleaner.Run(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.Deleted).To(ConsistOf("123456789012/"+cp, "123456789012/"+nodes))
-		Expect(account.roleNames()).To(BeEmpty())
-		Expect(account.deletedProfiles).To(ConsistOf(cp, nodes))
-		Expect(account.attached[cp]).To(BeEmpty())
-		Expect(account.inline[nodes]).To(BeEmpty())
-	})
-
-	It("only reports the roles in dry-run mode", func() {
-		cp := "control-plane-" + cluster
-		account.addRole(cp, ownedTags(cluster), daysAgo(400), daysAgo(200))
-		cleaner.Mode = controllers.LegacyRoleCleanupDryRun
-
-		result, err := cleaner.Run(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.Deleted).To(ConsistOf("123456789012/" + cp))
-		Expect(account.roleNames()).To(ConsistOf(cp))
-	})
-
-	It("keeps roles that were used recently", func() {
-		cp := "control-plane-" + cluster
-		account.addRole(cp, ownedTags(cluster), daysAgo(400), daysAgo(3))
-		nodes := "nodes-pool0-" + cluster
-		// Never used, but created recently.
-		account.addRole(nodes, ownedTags(cluster), daysAgo(5), nil)
-
-		result, err := cleaner.Run(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.Deleted).To(BeEmpty())
-		Expect(result.Kept).To(ConsistOf("123456789012/"+cp, "123456789012/"+nodes))
-		Expect(account.roleNames()).To(ConsistOf(cp, nodes))
-	})
-
-	It("keeps roles referenced as instance profile by a machine template that is not being deleted", func() {
-		cp := "control-plane-" + cluster
-		account.addRole(cp, ownedTags(cluster), daysAgo(400), daysAgo(200))
-		template := &capa.AWSMachineTemplate{
-			ObjectMeta: metav1.ObjectMeta{Name: cluster + "-control-plane", Namespace: namespace},
-			Spec: capa.AWSMachineTemplateSpec{Template: capa.AWSMachineTemplateResource{
-				Spec: capa.AWSMachineSpec{InstanceType: "m5.large", IAMInstanceProfile: cp},
-			}},
+	// createCrossplaneRole creates a Crossplane-managed role with the given
+	// AWS name.
+	createCrossplaneRole := func(awsName string, ready bool) {
+		readyStatus := "False"
+		if ready {
+			readyStatus = "True"
 		}
-		Expect(k8sClient.Create(ctx, template)).To(Succeed())
+		condition := func(conditionType, conditionStatus string) map[string]any {
+			return map[string]any{"type": conditionType, "status": conditionStatus}
+		}
+		role := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "iam.aws.upbound.io/v1beta1",
+			"kind":       "Role",
+			"metadata": map[string]any{
+				"name":        "xp-" + strings.ToLower(awsName),
+				"annotations": map[string]any{"crossplane.io/external-name": awsName},
+			},
+			"status": map[string]any{"conditions": []any{
+				condition("Synced", "True"),
+				condition("Ready", readyStatus),
+			}},
+		}}
+		Expect(k8sClient.Create(ctx, role)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(context.Background(), role)).To(Succeed()) })
+	}
 
-		result, err := cleaner.Run(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.Kept).To(ConsistOf("123456789012/" + cp))
-		Expect(account.roleNames()).To(ConsistOf(cp))
+	Context("for a cluster that no longer exists", func() {
+		It("deletes all roles the operator created, with their instance profiles and policies", func() {
+			cp := "control-plane-" + cluster
+			nodes := "nodes-pool0-" + cluster
+			bastion := "bastion-" + cluster
+			irsa := []string{
+				cluster + "-Route53Manager-Role",
+				cluster + "-irsa-role",
+				cluster + "-CertManager-Role",
+				cluster + "-ALBController-Role",
+				cluster + "-ebs-csi-driver-role",
+				cluster + "-efs-csi-driver-role",
+				cluster + "-cluster-autoscaler-role",
+			}
+			addUnusedRole(cp, cluster)
+			account.addRole(nodes, ownedTags(cluster), daysAgo(400), nil)
+			addUnusedRole(bastion, cluster)
+			for _, r := range irsa {
+				addUnusedRole(r, cluster)
+				account.inline[r] = []string{r + "-policy"}
+			}
+			account.instanceProfiles[cp] = []string{cp}
+			account.instanceProfiles[nodes] = []string{nodes}
+			account.attached[cp] = []string{"arn:aws:iam::aws:policy/Managed"}
+			account.inline[nodes] = []string{"nodes-policy"}
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			expected := []string{id(cp), id(nodes), id(bastion)}
+			for _, r := range irsa {
+				expected = append(expected, id(r))
+			}
+			Expect(result.Deleted).To(ConsistOf(expected))
+			Expect(result.Kept).To(BeEmpty())
+			Expect(account.roleNames()).To(BeEmpty())
+			Expect(account.deletedProfiles).To(ConsistOf(cp, nodes))
+		})
+
+		It("only reports the roles in dry-run mode", func() {
+			cp := "control-plane-" + cluster
+			certManager := cluster + "-CertManager-Role"
+			addUnusedRole(cp, cluster)
+			addUnusedRole(certManager, cluster)
+			cleaner.Mode = controllers.RoleCleanupDryRun
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Deleted).To(ConsistOf(id(cp), id(certManager)))
+			Expect(account.roleNames()).To(ConsistOf(cp, certManager))
+		})
+
+		It("keeps roles that were used recently", func() {
+			cp := "control-plane-" + cluster
+			account.addRole(cp, ownedTags(cluster), daysAgo(400), daysAgo(3))
+			certManager := cluster + "-CertManager-Role"
+			// Never used, but created recently.
+			account.addRole(certManager, ownedTags(cluster), daysAgo(5), nil)
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Deleted).To(BeEmpty())
+			Expect(result.Kept).To(ConsistOf(id(cp), id(certManager)))
+			Expect(account.roleNames()).To(ConsistOf(cp, certManager))
+		})
+
+		It("keeps roles referenced as instance profile by a machine template that is not being deleted", func() {
+			cp := "control-plane-" + cluster
+			addUnusedRole(cp, cluster)
+			template := &capa.AWSMachineTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: cluster + "-control-plane", Namespace: namespace},
+				Spec: capa.AWSMachineTemplateSpec{Template: capa.AWSMachineTemplateResource{
+					Spec: capa.AWSMachineSpec{InstanceType: "m5.large", IAMInstanceProfile: cp},
+				}},
+			}
+			Expect(k8sClient.Create(ctx, template)).To(Succeed())
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Kept).To(ConsistOf(id(cp)))
+			Expect(account.roleNames()).To(ConsistOf(cp))
+		})
+
+		It("keeps instance profiles it did not create", func() {
+			cp := "control-plane-" + cluster
+			addUnusedRole(cp, cluster)
+			account.instanceProfiles[cp] = []string{"shared-profile"}
+
+			_, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(account.roleNames()).To(BeEmpty())
+			Expect(account.removedFromProfiles).To(ConsistOf("shared-profile/" + cp))
+			Expect(account.deletedProfiles).To(BeEmpty())
+		})
 	})
 
-	It("keeps the roles of clusters on releases older than v34 and deletes them on newer releases", func() {
-		old := cluster + "old"
-		createCluster(old, "33.1.0")
-		createCluster(cluster, "35.2.2")
-		account.addRole("control-plane-"+old, ownedTags(old), daysAgo(400), daysAgo(200))
-		account.addRole("control-plane-"+cluster, ownedTags(cluster), daysAgo(400), daysAgo(200))
+	Context("for a cluster that still exists", func() {
+		It("keeps node roles until the cluster is on v34 and app roles until it is on v35", func() {
+			v33, v34 := cluster+"a", cluster+"b"
+			createCluster(v33, "33.1.0")
+			createCluster(v34, "34.5.1")
+			for _, c := range []string{v33, v34} {
+				createCrossplaneRole(c+"-control-plane", true)
+				addUnusedRole("control-plane-"+c, c)
+				addUnusedRole(c+"-CertManager-Role", c)
+			}
 
-		result, err := cleaner.Run(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.Kept).To(ConsistOf("123456789012/control-plane-" + old))
-		Expect(result.Deleted).To(ConsistOf("123456789012/control-plane-" + cluster))
-		Expect(account.roleNames()).To(ConsistOf("control-plane-" + old))
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Deleted).To(ConsistOf(id("control-plane-" + v34)))
+			Expect(result.Kept).To(ConsistOf(id("control-plane-"+v33), id(v33+"-CertManager-Role"), id(v34+"-CertManager-Role")))
+		})
+
+		It("only deletes node roles once the Crossplane replacement exists and is Ready", func() {
+			createCluster(cluster, "36.2.0")
+			cp := "control-plane-" + cluster
+			nodes := "nodes-pool0-" + cluster
+			addUnusedRole(cp, cluster)
+			addUnusedRole(nodes, cluster)
+			createCrossplaneRole(cluster+"-control-plane", true)
+			createCrossplaneRole(cluster+"-worker", false)
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Deleted).To(ConsistOf(id(cp)))
+			Expect(result.Kept).To(ConsistOf(id(nodes)))
+		})
+
+		It("keeps node roles when the replacement does not exist", func() {
+			createCluster(cluster, "36.2.0")
+			nodes := "nodes-pool0-" + cluster
+			addUnusedRole(nodes, cluster)
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Kept).To(ConsistOf(id(nodes)))
+			Expect(account.roleNames()).To(ConsistOf(nodes))
+		})
+
+		It("deletes app roles without a replacement, but keeps them while the replacement is not Ready", func() {
+			createCluster(cluster, "36.2.0")
+			efs := cluster + "-efs-csi-driver-role"
+			certManager := cluster + "-CertManager-Role"
+			externalDNS := cluster + "-Route53Manager-Role"
+			addUnusedRole(efs, cluster)
+			addUnusedRole(certManager, cluster)
+			addUnusedRole(externalDNS, cluster)
+			// No EFS replacement: the app is not installed.
+			createCrossplaneRole(cluster+"-cert-manager", false)
+			createCrossplaneRole(cluster+"-external-dns", true)
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Deleted).To(ConsistOf(id(efs), id(externalDNS)))
+			Expect(result.Kept).To(ConsistOf(id(certManager)))
+			Expect(account.roleNames()).To(ConsistOf(certManager))
+		})
 	})
 
-	It("ignores roles that are not legacy roles of this operator", func() {
+	It("ignores roles that were not created by this operator", func() {
 		unowned := "control-plane-" + cluster + "x"
 		crossplane := "nodes-pool1-" + cluster
 		wrongCluster := "nodes-pool2-" + cluster
 		newName := cluster + "-control-plane"
+		otherApp := cluster + "-cert-manager"
 		account.addRole(unowned, []iamtypes.Tag{{Key: aws.String(controllers.ClusterTagPrefix + cluster + "x"), Value: aws.String("owned")}}, daysAgo(400), nil)
 		account.addRole(crossplane, append(ownedTags(cluster), iamtypes.Tag{Key: aws.String("crossplane-kind"), Value: aws.String("role.iam.aws.upbound.io")}), daysAgo(400), nil)
 		account.addRole(wrongCluster, ownedTags("someone-else"), daysAgo(400), nil)
 		account.addRole(newName, ownedTags(cluster), daysAgo(400), nil)
+		account.addRole(otherApp, ownedTags(cluster), daysAgo(400), nil)
 
 		result, err := cleaner.Run(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.Deleted).To(BeEmpty())
 		Expect(result.Kept).To(BeEmpty())
-		Expect(account.roleNames()).To(ConsistOf(unowned, crossplane, wrongCluster, newName))
-	})
-
-	It("keeps instance profiles it did not create", func() {
-		cp := "control-plane-" + cluster
-		account.addRole(cp, ownedTags(cluster), daysAgo(400), daysAgo(200))
-		account.instanceProfiles[cp] = []string{"shared-profile"}
-
-		_, err := cleaner.Run(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(account.roleNames()).To(BeEmpty())
-		Expect(account.removedFromProfiles).To(ConsistOf("shared-profile/" + cp))
-		Expect(account.deletedProfiles).To(BeEmpty())
+		Expect(account.roleNames()).To(ConsistOf(unowned, crossplane, wrongCluster, newName, otherApp))
 	})
 })
 

@@ -33,14 +33,6 @@
                 }
             }
         },
-        "legacyRoleCleanup": {
-            "type": "string",
-            "enum": [
-                "off",
-                "dry-run",
-                "delete"
-            ]
-        },
         "pod": {
             "type": "object",
             "properties": {
@@ -86,6 +78,14 @@
                     "type": "string"
                 }
             }
+        },
+        "roleCleanup": {
+            "type": "string",
+            "enum": [
+                "off",
+                "dry-run",
+                "delete"
+            ]
         },
         "securityContext": {
             "type": "object",

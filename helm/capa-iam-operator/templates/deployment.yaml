@@ -52,7 +52,7 @@ spec:
         - /manager
         args:
         - --leader-elect
-        - --legacy-role-cleanup={{ .Values.legacyRoleCleanup }}
+        - --role-cleanup={{ .Values.roleCleanup }}
         securityContext:
           {{- with .Values.securityContext }}
             {{- . | toYaml | nindent 10 }}

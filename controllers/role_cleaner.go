@@ -18,22 +18,21 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// LegacyRoleCleanupMode controls what the LegacyRoleCleaner does with the
-// legacy roles it finds.
-type LegacyRoleCleanupMode string
+// RoleCleanupMode controls what the RoleCleaner does with the roles it finds.
+type RoleCleanupMode string
 
 const (
-	LegacyRoleCleanupOff    LegacyRoleCleanupMode = "off"
-	LegacyRoleCleanupDryRun LegacyRoleCleanupMode = "dry-run"
-	LegacyRoleCleanupDelete LegacyRoleCleanupMode = "delete"
+	RoleCleanupOff    RoleCleanupMode = "off"
+	RoleCleanupDryRun RoleCleanupMode = "dry-run"
+	RoleCleanupDelete RoleCleanupMode = "delete"
 )
 
-func ParseLegacyRoleCleanupMode(s string) (LegacyRoleCleanupMode, error) {
-	switch m := LegacyRoleCleanupMode(s); m {
-	case LegacyRoleCleanupOff, LegacyRoleCleanupDryRun, LegacyRoleCleanupDelete:
+func ParseRoleCleanupMode(s string) (RoleCleanupMode, error) {
+	switch m := RoleCleanupMode(s); m {
+	case RoleCleanupOff, RoleCleanupDryRun, RoleCleanupDelete:
 		return m, nil
 	}
-	return "", fmt.Errorf("invalid legacy role cleanup mode %q, must be one of %q, %q or %q", s, LegacyRoleCleanupOff, LegacyRoleCleanupDryRun, LegacyRoleCleanupDelete)
+	return "", fmt.Errorf("invalid role cleanup mode %q, must be one of %q, %q or %q", s, RoleCleanupOff, RoleCleanupDryRun, RoleCleanupDelete)
 }
 
 const (
@@ -45,17 +44,103 @@ const (
 	ClusterTagPrefix = "sigs.k8s.io/cluster-api-provider-aws/cluster/"
 	// crossplaneKindTag is set on roles managed by Crossplane.
 	crossplaneKindTag = "crossplane-kind"
+	// externalNameAnnotation holds the AWS name of a Crossplane managed
+	// resource.
+	externalNameAnnotation = "crossplane.io/external-name"
 
 	releaseLabel = "release.giantswarm.io/version"
 	specField    = "spec"
 )
 
-// crossplaneNodeRolesRelease is the first release in which `cluster-aws`
-// manages the control-plane and nodes roles with Crossplane. Clusters on
-// older releases still use the legacy roles.
-var crossplaneNodeRolesRelease = semver.MustParse("34.0.0")
+var (
+	// nodeRolesRelease is the first release in which `cluster-aws` manages the
+	// control-plane and nodes roles with Crossplane.
+	nodeRolesRelease = semver.MustParse("34.0.0")
+	// appRolesRelease is the first release for which this operator no longer
+	// created the IRSA roles of the apps.
+	appRolesRelease = semver.MustParse("35.0.0")
+)
 
-// IAMAPI is the part of the IAM API the LegacyRoleCleaner uses.
+// roleKind is a kind of role earlier versions of this operator created.
+type roleKind struct {
+	name string
+	// matches returns whether role is a role of this kind for cluster.
+	matches func(role, cluster string) bool
+	// replacement returns the name of the Crossplane-managed role that took
+	// over, or "" if there is none.
+	replacement func(cluster string) string
+	// replacementRequired means that every cluster has the replacement. If
+	// it is false, the replacement only exists if the app is installed and
+	// gets its role from Crossplane on this management cluster.
+	replacementRequired bool
+	// lastRelease is the first release in which the operator no longer
+	// created roles of this kind. A cluster on an older release may still use
+	// them.
+	lastRelease *semver.Version
+}
+
+func named(format string) func(string, string) bool {
+	return func(role, cluster string) bool { return role == fmt.Sprintf(format, cluster) }
+}
+
+func replacedBy(format string) func(string) string {
+	return func(cluster string) string { return fmt.Sprintf(format, cluster) }
+}
+
+// roleKinds are all kinds of roles earlier versions of this operator created.
+var roleKinds = []roleKind{
+	{
+		name:                "control-plane",
+		matches:             named("control-plane-%s"),
+		replacement:         replacedBy("%s-control-plane"),
+		replacementRequired: true,
+		lastRelease:         nodeRolesRelease,
+	},
+	{
+		name: "nodes",
+		// `nodes-<pool>-<cluster>`.
+		matches: func(role, cluster string) bool {
+			return strings.HasPrefix(role, "nodes-") && strings.HasSuffix(role, "-"+cluster) && len(role) > len("nodes-")+len(cluster)+1
+		},
+		replacement:         replacedBy("%s-worker"),
+		replacementRequired: true,
+		lastRelease:         nodeRolesRelease,
+	},
+	{
+		name: "bastion",
+		matches: func(role, cluster string) bool {
+			return role == "bastion-"+cluster || role == cluster+"-bastion"
+		},
+		replacement: func(string) string { return "" },
+		lastRelease: nodeRolesRelease,
+	},
+	{name: "route53", matches: named("%s-Route53Manager-Role"), replacement: replacedBy("%s-external-dns"), lastRelease: appRolesRelease},
+	{name: "irsa", matches: named("%s-irsa-role"), replacement: replacedBy("%s-external-dns"), lastRelease: appRolesRelease},
+	{name: "cert-manager", matches: named("%s-CertManager-Role"), replacement: replacedBy("%s-cert-manager"), lastRelease: appRolesRelease},
+	{name: "alb-controller", matches: named("%s-ALBController-Role"), replacement: replacedBy("%s-aws-load-balancer-controller-role"), lastRelease: appRolesRelease},
+	{name: "ebs-csi-driver", matches: named("%s-ebs-csi-driver-role"), replacement: replacedBy("%s-ebs-csi-driver"), lastRelease: appRolesRelease},
+	{name: "efs-csi-driver", matches: named("%s-efs-csi-driver-role"), replacement: replacedBy("%s-aws-efs-csi-driver-role"), lastRelease: appRolesRelease},
+	{name: "cluster-autoscaler", matches: named("%s-cluster-autoscaler-role"), replacement: replacedBy("%s-cluster-autoscaler"), lastRelease: appRolesRelease},
+}
+
+// mayBeOperatorRole returns whether a role name can belong to one of the
+// roleKinds, for some cluster. ListRoles returns neither tags nor last usage,
+// so this keeps us from getting every role in the account.
+func mayBeOperatorRole(name string) bool {
+	for _, prefix := range []string{"control-plane-", "nodes-", "bastion-"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	for _, suffix := range []string{"-bastion", "-Route53Manager-Role", "-irsa-role", "-CertManager-Role", "-ALBController-Role", "-ebs-csi-driver-role", "-efs-csi-driver-role", "-cluster-autoscaler-role"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IAMAPI is the part of the IAM API the RoleCleaner uses.
 type IAMAPI interface {
 	iam.ListRolesAPIClient
 	iam.ListAttachedRolePoliciesAPIClient
@@ -78,28 +163,34 @@ var (
 	awsClusterGVK         = capaInfrastructure.WithKind("AWSCluster")
 	awsClusterIdentityGVK = capaInfrastructure.WithKind("AWSClusterRoleIdentity")
 	clusterGVK            = schema.GroupVersionKind{Group: "cluster.x-k8s.io", Version: "v1beta1", Kind: "Cluster"}
+	crossplaneRoleGVK     = schema.GroupVersionKind{Group: "iam.aws.upbound.io", Version: "v1beta1", Kind: "Role"}
 )
 
-// LegacyRoleCleaner deletes the `control-plane-<cluster>` and
-// `nodes-<pool>-<cluster>` roles (and their instance profiles) that versions
-// of this operator before release v34 created. Since v34, `cluster-aws`
-// manages these roles with Crossplane under other names, and the legacy roles
-// are left behind.
+// RoleCleaner deletes the IAM roles, with their instance profiles and
+// policies, that earlier versions of this operator created (see roleKinds):
+// the node roles of clusters created before release v34 and the IRSA roles of
+// the apps. `cluster-aws` and the apps now get their roles from Crossplane
+// under other names, and the operator's roles are left behind, also for
+// clusters that no longer exist.
 //
 // A role is only deleted if all of the following hold:
 //   - it carries the OwnedTag and the cluster tag, and no Crossplane tag,
-//   - its name is the legacy name for the cluster in its cluster tag,
+//   - its name is the name of one of the roleKinds for the cluster in its
+//     cluster tag,
 //   - no AWSMachineTemplate, AWSMachinePool or KarpenterMachinePool that is
 //     not being deleted references it as instance profile,
-//   - if the cluster still exists on this management cluster, it is on
-//     release v34 or newer,
+//   - if the cluster still exists on this management cluster:
+//   - it is on a release in which the operator no longer created the role,
+//   - the Crossplane-managed replacement role is Ready. For the node roles,
+//     it must exist; for the app roles, it must be Ready if it exists (an app
+//     may not be installed, or may get its role elsewhere),
 //   - AWS reports that the role was not used for at least MinUnusedAge (or,
 //     if it was never used, it was created at least MinUnusedAge ago).
-type LegacyRoleCleaner struct {
+type RoleCleaner struct {
 	// Reader reads from the API server directly.
 	Reader           client.Reader
 	IAMClientFactory IAMClientFactory
-	Mode             LegacyRoleCleanupMode
+	Mode             RoleCleanupMode
 	Interval         time.Duration
 	MinUnusedAge     time.Duration
 	// Now is used in tests. It defaults to time.Now.
@@ -108,12 +199,12 @@ type LegacyRoleCleaner struct {
 
 // Start runs the cleanup once and then every Interval until ctx is cancelled.
 // It implements manager.Runnable, so the manager only runs it on the leader.
-func (r *LegacyRoleCleaner) Start(ctx context.Context) error {
-	logger := log.FromContext(ctx).WithName("legacy-role-cleaner").WithValues("mode", r.Mode)
+func (r *RoleCleaner) Start(ctx context.Context) error {
+	logger := log.FromContext(ctx).WithName("role-cleaner").WithValues("mode", r.Mode)
 	ctx = log.IntoContext(ctx, logger)
 
-	if r.Mode == LegacyRoleCleanupOff {
-		logger.Info("legacy role cleanup is off")
+	if r.Mode == RoleCleanupOff {
+		logger.Info("role cleanup is off")
 		return nil
 	}
 
@@ -122,9 +213,9 @@ func (r *LegacyRoleCleaner) Start(ctx context.Context) error {
 	for {
 		result, err := r.Run(ctx)
 		if err != nil {
-			logger.Error(err, "legacy role cleanup failed", "deleted", result.Deleted, "kept", result.Kept)
+			logger.Error(err, "role cleanup failed", "deleted", result.Deleted, "kept", result.Kept)
 		} else {
-			logger.Info("legacy role cleanup finished", "deleted", result.Deleted, "kept", result.Kept)
+			logger.Info("role cleanup finished", "deleted", result.Deleted, "kept", result.Kept)
 		}
 
 		select {
@@ -136,7 +227,7 @@ func (r *LegacyRoleCleaner) Start(ctx context.Context) error {
 }
 
 // CleanupResult lists the roles a Run deleted (or would have deleted in
-// dry-run mode) and the legacy roles it kept, by "<account>/<role>".
+// dry-run mode) and the operator's roles it kept, by "<account>/<role>".
 type CleanupResult struct {
 	Deleted []string
 	Kept    []string
@@ -154,11 +245,14 @@ type clusterInfo struct {
 	// referencedProfiles are the instance profiles referenced by machine
 	// templates and pools that are not being deleted.
 	referencedProfiles map[string]bool
+	// crossplaneRoles maps the AWS names of Crossplane-managed roles to
+	// whether they are Ready.
+	crossplaneRoles map[string]bool
 }
 
-// Run looks for legacy roles in all AWS accounts used by clusters on this
-// management cluster and deletes the ones that are safe to delete.
-func (r *LegacyRoleCleaner) Run(ctx context.Context) (CleanupResult, error) {
+// Run looks for the operator's roles in all AWS accounts used by clusters on
+// this management cluster and deletes the ones that are safe to delete.
+func (r *RoleCleaner) Run(ctx context.Context) (CleanupResult, error) {
 	var result CleanupResult
 
 	accounts, err := r.accounts(ctx)
@@ -188,7 +282,7 @@ func (r *LegacyRoleCleaner) Run(ctx context.Context) (CleanupResult, error) {
 
 // accounts returns one entry per AWSClusterRoleIdentity used by an AWSCluster
 // on this management cluster, with the region of one of its clusters.
-func (r *LegacyRoleCleaner) accounts(ctx context.Context) ([]account, error) {
+func (r *RoleCleaner) accounts(ctx context.Context) ([]account, error) {
 	awsClusters, err := r.list(ctx, awsClusterGVK)
 	if err != nil {
 		return nil, fmt.Errorf("listing AWSClusters: %w", err)
@@ -224,8 +318,8 @@ func (r *LegacyRoleCleaner) accounts(ctx context.Context) ([]account, error) {
 	return result, nil
 }
 
-func (r *LegacyRoleCleaner) clusterInfo(ctx context.Context) (clusterInfo, error) {
-	info := clusterInfo{releases: map[string]string{}, referencedProfiles: map[string]bool{}}
+func (r *RoleCleaner) clusterInfo(ctx context.Context) (clusterInfo, error) {
+	info := clusterInfo{releases: map[string]string{}, referencedProfiles: map[string]bool{}, crossplaneRoles: map[string]bool{}}
 
 	clusters, err := r.list(ctx, clusterGVK)
 	if err != nil {
@@ -257,10 +351,36 @@ func (r *LegacyRoleCleaner) clusterInfo(ctx context.Context) (clusterInfo, error
 			}
 		}
 	}
+
+	// Without Crossplane, no replacement counts as Ready, so no role of an
+	// existing cluster with a required replacement is deleted.
+	roles, err := r.list(ctx, crossplaneRoleGVK)
+	if err != nil && !isNotServed(err) {
+		return info, fmt.Errorf("listing Crossplane roles: %w", err)
+	}
+	for _, role := range roles {
+		name := role.GetAnnotations()[externalNameAnnotation]
+		if name == "" {
+			name = role.GetName()
+		}
+		info.crossplaneRoles[name] = isReady(role)
+	}
+
 	return info, nil
 }
 
-func (r *LegacyRoleCleaner) cleanAccount(ctx context.Context, iamClient IAMAPI, a account, info clusterInfo, result *CleanupResult) error {
+func isReady(o unstructured.Unstructured) bool {
+	conditions, _, _ := unstructured.NestedSlice(o.Object, "status", "conditions")
+	for _, c := range conditions {
+		condition, ok := c.(map[string]any)
+		if ok && condition["type"] == "Ready" {
+			return condition["status"] == "True"
+		}
+	}
+	return false
+}
+
+func (r *RoleCleaner) cleanAccount(ctx context.Context, iamClient IAMAPI, a account, info clusterInfo, result *CleanupResult) error {
 	logger := log.FromContext(ctx)
 
 	paginator := iam.NewListRolesPaginator(iamClient, &iam.ListRolesInput{})
@@ -272,9 +392,7 @@ func (r *LegacyRoleCleaner) cleanAccount(ctx context.Context, iamClient IAMAPI, 
 
 		for _, listed := range page.Roles {
 			name := aws.ToString(listed.RoleName)
-			// ListRoles returns neither tags nor last usage, so we only get
-			// roles whose name can be a legacy name.
-			if !strings.HasPrefix(name, "control-plane-") && !strings.HasPrefix(name, "nodes-") {
+			if !mayBeOperatorRole(name) {
 				continue
 			}
 			out, err := iamClient.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
@@ -286,35 +404,36 @@ func (r *LegacyRoleCleaner) cleanAccount(ctx context.Context, iamClient IAMAPI, 
 			}
 
 			id := fmt.Sprintf("%s/%s", accountID(a.roleARN), name)
-			l := logger.WithValues("role", name)
-			deletable, reason := r.isDeletable(out.Role, info)
+			kind, deletable, reason := r.isDeletable(out.Role, info)
+			if kind == nil {
+				continue
+			}
+			l := logger.WithValues("role", name, "kind", kind.name)
 			if !deletable {
-				if reason != "" {
-					l.Info("keeping legacy role", "reason", reason)
-					result.Kept = append(result.Kept, id)
-				}
+				l.Info("keeping role", "reason", reason)
+				result.Kept = append(result.Kept, id)
 				continue
 			}
 
-			if r.Mode != LegacyRoleCleanupDelete {
-				l.Info("would delete legacy role (dry run)")
+			if r.Mode != RoleCleanupDelete {
+				l.Info("would delete role (dry run)")
 				result.Deleted = append(result.Deleted, id)
 				continue
 			}
 			if err := deleteRole(ctx, iamClient, name); err != nil {
 				return fmt.Errorf("deleting role %q: %w", name, err)
 			}
-			l.Info("deleted legacy role")
+			l.Info("deleted role")
 			result.Deleted = append(result.Deleted, id)
 		}
 	}
 	return nil
 }
 
-// isDeletable decides whether role is a legacy role that is safe to delete.
-// If it is not, reason says why a legacy role is kept, and is empty for roles
-// that are not legacy roles of this operator at all.
-func (r *LegacyRoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo) (bool, string) {
+// isDeletable decides whether role is a role of this operator that is safe to
+// delete. kind is nil if the role is not one of this operator's roles at all.
+// Otherwise, if the role is not deletable, reason says why it is kept.
+func (r *RoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo) (kind *roleKind, deletable bool, reason string) {
 	name := aws.ToString(role.RoleName)
 
 	owned := false
@@ -323,7 +442,7 @@ func (r *LegacyRoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo) (
 		key := aws.ToString(tag.Key)
 		switch {
 		case key == crossplaneKindTag:
-			return false, ""
+			return nil, false, ""
 		case key == OwnedTag:
 			owned = true
 		case strings.HasPrefix(key, ClusterTagPrefix):
@@ -331,27 +450,41 @@ func (r *LegacyRoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo) (
 		}
 	}
 	if !owned || cluster == "" {
-		return false, ""
+		return nil, false, ""
 	}
 	// The name alone is ambiguous (`nodes-a-b-c` could belong to cluster `c`
 	// or `b-c`), so the cluster comes from the tag.
-	isControlPlaneRole := name == "control-plane-"+cluster
-	isNodesRole := strings.HasPrefix(name, "nodes-") && strings.HasSuffix(name, "-"+cluster)
-	if !isControlPlaneRole && !isNodesRole {
-		return false, ""
+	for i := range roleKinds {
+		if roleKinds[i].matches(name, cluster) {
+			kind = &roleKinds[i]
+			break
+		}
+	}
+	if kind == nil {
+		return nil, false, ""
 	}
 
 	if info.referencedProfiles[name] {
-		return false, "referenced as instance profile by a machine template or pool"
+		return kind, false, "referenced as instance profile by a machine template or pool"
 	}
 
 	if release, exists := info.releases[cluster]; exists {
 		v, err := semver.NewVersion(release)
 		if err != nil {
-			return false, fmt.Sprintf("cluster %q has no valid release label %q", cluster, release)
+			return kind, false, fmt.Sprintf("cluster %q has no valid release label %q", cluster, release)
 		}
-		if v.LessThan(crossplaneNodeRolesRelease) {
-			return false, fmt.Sprintf("cluster %q is on release %s, older than %s", cluster, v, crossplaneNodeRolesRelease)
+		if v.LessThan(kind.lastRelease) {
+			return kind, false, fmt.Sprintf("cluster %q is on release %s, older than %s", cluster, v, kind.lastRelease)
+		}
+
+		if replacement := kind.replacement(cluster); replacement != "" {
+			ready, found := info.crossplaneRoles[replacement]
+			switch {
+			case !found && kind.replacementRequired:
+				return kind, false, fmt.Sprintf("replacement role %q not found", replacement)
+			case found && !ready:
+				return kind, false, fmt.Sprintf("replacement role %q is not Ready", replacement)
+			}
 		}
 	}
 
@@ -364,10 +497,10 @@ func (r *LegacyRoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo) (
 		lastActivity = aws.ToTime(role.RoleLastUsed.LastUsedDate)
 	}
 	if unused := now().Sub(lastActivity); unused < r.MinUnusedAge {
-		return false, fmt.Sprintf("last used or created %s ago, less than %s", unused.Round(time.Hour), r.MinUnusedAge)
+		return kind, false, fmt.Sprintf("last used or created %s ago, less than %s", unused.Round(time.Hour), r.MinUnusedAge)
 	}
 
-	return true, ""
+	return kind, true, ""
 }
 
 // deleteRole removes the role from its instance profiles, deletes the
@@ -434,7 +567,7 @@ func deleteRole(ctx context.Context, iamClient IAMAPI, name string) error {
 	return nil
 }
 
-func (r *LegacyRoleCleaner) list(ctx context.Context, gvk schema.GroupVersionKind) ([]unstructured.Unstructured, error) {
+func (r *RoleCleaner) list(ctx context.Context, gvk schema.GroupVersionKind) ([]unstructured.Unstructured, error) {
 	var result []unstructured.Unstructured
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))

@@ -56,9 +56,9 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var sweepInterval time.Duration
-	var legacyRoleCleanup string
-	var legacyRoleCleanupInterval time.Duration
-	var legacyRoleMinUnusedAge time.Duration
+	var roleCleanup string
+	var roleCleanupInterval time.Duration
+	var roleMinUnusedAge time.Duration
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -66,13 +66,13 @@ func main() {
 			"Enabling this will ensure there is only one active controller manager.")
 	flag.DurationVar(&sweepInterval, "sweep-interval", 10*time.Minute,
 		"Time between two sweeps that remove the operator's finalizers.")
-	flag.StringVar(&legacyRoleCleanup, "legacy-role-cleanup", string(controllers.LegacyRoleCleanupDryRun),
-		"What to do with the legacy control-plane and nodes roles created before release v34: "+
+	flag.StringVar(&roleCleanup, "role-cleanup", string(controllers.RoleCleanupDryRun),
+		"What to do with the IAM roles earlier versions of the operator created (node roles and app IRSA roles): "+
 			"off, dry-run (only log them) or delete.")
-	flag.DurationVar(&legacyRoleCleanupInterval, "legacy-role-cleanup-interval", time.Hour,
-		"Time between two runs of the legacy role cleanup.")
-	flag.DurationVar(&legacyRoleMinUnusedAge, "legacy-role-min-unused-age", 30*24*time.Hour,
-		"Only delete legacy roles that AWS reports as unused for at least this long.")
+	flag.DurationVar(&roleCleanupInterval, "role-cleanup-interval", time.Hour,
+		"Time between two runs of the role cleanup.")
+	flag.DurationVar(&roleMinUnusedAge, "role-min-unused-age", 30*24*time.Hour,
+		"Only delete roles that AWS reports as unused for at least this long.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -81,7 +81,7 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	cleanupMode, err := controllers.ParseLegacyRoleCleanupMode(legacyRoleCleanup)
+	cleanupMode, err := controllers.ParseRoleCleanupMode(roleCleanup)
 	if err != nil {
 		setupLog.Error(err, "invalid flag")
 		os.Exit(1)
@@ -113,14 +113,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := mgr.Add(&controllers.LegacyRoleCleaner{
+	if err := mgr.Add(&controllers.RoleCleaner{
 		Reader:           mgr.GetAPIReader(),
 		IAMClientFactory: newIAMClient,
 		Mode:             cleanupMode,
-		Interval:         legacyRoleCleanupInterval,
-		MinUnusedAge:     legacyRoleMinUnusedAge,
+		Interval:         roleCleanupInterval,
+		MinUnusedAge:     roleMinUnusedAge,
 	}); err != nil {
-		setupLog.Error(err, "unable to add legacy role cleaner")
+		setupLog.Error(err, "unable to add role cleaner")
 		os.Exit(1)
 	}
 

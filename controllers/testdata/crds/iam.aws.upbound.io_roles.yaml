@@ -1,0 +1,22 @@
+# Minimal stand-in for the Crossplane AWS provider's Role CRD, for envtest. The
+# role cleaner only reads metadata and status.conditions.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: roles.iam.aws.upbound.io
+spec:
+  group: iam.aws.upbound.io
+  names:
+    kind: Role
+    listKind: RoleList
+    plural: roles
+    singular: role
+  scope: Cluster
+  versions:
+  - name: v1beta1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
