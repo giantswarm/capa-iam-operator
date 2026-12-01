@@ -95,7 +95,7 @@ func (r *FinalizerRemover) Sweep(ctx context.Context) (removed, remaining int, e
 
 	for _, gvk := range r.Kinds {
 		objects, err := r.listWithFinalizer(ctx, gvk)
-		if meta.IsNoMatchError(err) || k8serrors.IsNotFound(err) {
+		if isNotServed(err) {
 			logger.V(1).Info("kind not served, skipping", "kind", gvk.String())
 			continue
 		}
@@ -209,4 +209,10 @@ func withoutOwnFinalizers(finalizers []string) []string {
 		}
 	}
 	return result
+}
+
+// isNotServed returns whether err says that the API server does not serve the
+// requested kind, e.g. because its CRD is not installed.
+func isNotServed(err error) bool {
+	return meta.IsNoMatchError(err) || k8serrors.IsNotFound(err)
 }

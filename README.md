@@ -11,7 +11,7 @@ These roles are no longer managed by this operator:
 
 - Since release v34, `cluster-aws` manages the control-plane and nodes roles with Crossplane.
 - The apps create their own IRSA roles.
-- For clusters on release v35 or newer, earlier versions of this operator deleted the roles they had created.
+- For clusters on release v35 or newer, earlier versions of this operator deleted the IRSA roles they had created.
 
 ## What it does now
 
@@ -27,3 +27,24 @@ done
 ```
 
 An empty output means the operator can be removed.
+
+## Legacy node roles
+
+Before release v34 the operator created the node roles itself, named `control-plane-<cluster>` and `nodes-<pool>-<cluster>`. Since v34 `cluster-aws` creates its own roles under other names (`<cluster>-control-plane`, `<cluster>-worker`), and the legacy roles were left behind in the AWS accounts.
+
+The operator looks for these roles every `--legacy-role-cleanup-interval` (default 1 hour) in every AWS account used by an `AWSCluster` on the management cluster. It assumes the role of the cluster's `AWSClusterRoleIdentity`. It deletes a role, with its instance profile and policies, only if all of the following hold:
+
+- The role is tagged `capi-iam-controller/owned` and `sigs.k8s.io/cluster-api-provider-aws/cluster/<cluster>`, has no `crossplane-kind` tag, and its name is the legacy name for that cluster.
+- No `AWSMachineTemplate`, `AWSMachinePool` or `KarpenterMachinePool` that isn't being deleted references it as instance profile.
+- If the cluster still exists on the management cluster, it is on release v34 or newer.
+- AWS reports that the role wasn't used for at least `--legacy-role-min-unused-age` (default 30 days). A role that was never used must have been created at least that long ago.
+
+The chart value `legacyRoleCleanup` sets the mode:
+
+| Value | Behaviour |
+|---|---|
+| `dry-run` (default) | Logs `would delete legacy role` for each role it would delete, and `keeping legacy role` with the reason for legacy roles it keeps. Deletes nothing. |
+| `delete` | Deletes the roles. |
+| `off` | Doesn't look for legacy roles. |
+
+Each run logs a summary with the roles it deleted (or would delete) and kept.

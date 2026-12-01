@@ -17,9 +17,16 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -49,6 +56,9 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var sweepInterval time.Duration
+	var legacyRoleCleanup string
+	var legacyRoleCleanupInterval time.Duration
+	var legacyRoleMinUnusedAge time.Duration
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -56,6 +66,13 @@ func main() {
 			"Enabling this will ensure there is only one active controller manager.")
 	flag.DurationVar(&sweepInterval, "sweep-interval", 10*time.Minute,
 		"Time between two sweeps that remove the operator's finalizers.")
+	flag.StringVar(&legacyRoleCleanup, "legacy-role-cleanup", string(controllers.LegacyRoleCleanupDryRun),
+		"What to do with the legacy control-plane and nodes roles created before release v34: "+
+			"off, dry-run (only log them) or delete.")
+	flag.DurationVar(&legacyRoleCleanupInterval, "legacy-role-cleanup-interval", time.Hour,
+		"Time between two runs of the legacy role cleanup.")
+	flag.DurationVar(&legacyRoleMinUnusedAge, "legacy-role-min-unused-age", 30*24*time.Hour,
+		"Only delete legacy roles that AWS reports as unused for at least this long.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -63,6 +80,12 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	cleanupMode, err := controllers.ParseLegacyRoleCleanupMode(legacyRoleCleanup)
+	if err != nil {
+		setupLog.Error(err, "invalid flag")
+		os.Exit(1)
+	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
@@ -90,6 +113,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := mgr.Add(&controllers.LegacyRoleCleaner{
+		Reader:           mgr.GetAPIReader(),
+		IAMClientFactory: newIAMClient,
+		Mode:             cleanupMode,
+		Interval:         legacyRoleCleanupInterval,
+		MinUnusedAge:     legacyRoleMinUnusedAge,
+	}); err != nil {
+		setupLog.Error(err, "unable to add legacy role cleaner")
+		os.Exit(1)
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
@@ -104,4 +138,15 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// newIAMClient returns an IAM client that assumes roleARN, the role of an
+// AWSClusterRoleIdentity, using the operator's own credentials.
+func newIAMClient(ctx context.Context, roleARN, region string) (controllers.IAMAPI, error) {
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	if err != nil {
+		return nil, err
+	}
+	cfg.Credentials = aws.NewCredentialsCache(stscreds.NewAssumeRoleProvider(sts.NewFromConfig(cfg), roleARN))
+	return iam.NewFromConfig(cfg), nil
 }

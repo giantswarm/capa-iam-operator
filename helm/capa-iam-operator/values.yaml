@@ -3,6 +3,10 @@ aws:
   secretAccessKey: secretkey
   region: region
 
+# What to do with the legacy `control-plane-<cluster>` and `nodes-<pool>-<cluster>`
+# IAM roles created before release v34: off, dry-run (only log them) or delete.
+legacyRoleCleanup: dry-run
+
 image:
   name: "giantswarm/capa-iam-operator"
   tag: ""

@@ -7,13 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Delete the legacy `control-plane-<cluster>` and `nodes-<pool>-<cluster>` roles, with their instance profiles and policies, that the operator created before release v34. A role is only deleted if it is tagged as owned by the operator and by its cluster, no machine template or pool references it, its cluster (if it still exists) is on v34 or newer, and AWS reports it unused for at least `--legacy-role-min-unused-age` (default 30 days). The chart value `legacyRoleCleanup` (`dry-run` by default, `delete` or `off`) controls whether roles are only logged or deleted.
+
 ### Changed
 
-- The operator no longer manages IAM roles. It only removes its finalizers (`capa-iam-operator.finalizers.giantswarm.io/*`) from `AWSCluster`, `AWSMachineTemplate`, `AWSMachinePool`, `KarpenterMachinePool`, `AWSManagedControlPlane` and `ConfigMap` objects, including objects that are being deleted, so that the operator can be uninstalled and archived. It sweeps all namespaces at start and then every `--sweep-interval` (default 10 minutes).
+- The operator no longer creates or reconciles IAM roles. It removes its finalizers (`capa-iam-operator.finalizers.giantswarm.io/*`) from `AWSCluster`, `AWSMachineTemplate`, `AWSMachinePool`, `KarpenterMachinePool`, `AWSManagedControlPlane` and `ConfigMap` objects, including objects that are being deleted, so that the operator can be uninstalled and archived. It sweeps all namespaces at start and then every `--sweep-interval` (default 10 minutes).
 
 ### Removed
 
-- Remove the `AWSMachineTemplate`, `MachinePool` and `AWSManagedControlPlane` controllers, the IAM role management, the AWS clients and the `--enable-route53-role` flag.
+- Remove the `AWSMachineTemplate`, `MachinePool` and `AWSManagedControlPlane` controllers, the creation and reconciliation of IAM roles and the `--enable-route53-role` flag.
 
 ## [3.1.1] - 2026-11-18
 
