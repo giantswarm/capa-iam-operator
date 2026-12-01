@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The operator no longer manages IAM roles. It only removes its finalizers (`capa-iam-operator.finalizers.giantswarm.io/*`) from `AWSCluster`, `AWSMachineTemplate`, `AWSMachinePool`, `KarpenterMachinePool`, `AWSManagedControlPlane` and `ConfigMap` objects, including objects that are being deleted, so that the operator can be uninstalled and archived. It sweeps all namespaces at start and then every `--sweep-interval` (default 10 minutes).
+
+### Removed
+
+- Remove the `AWSMachineTemplate`, `MachinePool` and `AWSManagedControlPlane` controllers, the IAM role management, the AWS clients and the `--enable-route53-role` flag.
+
 ## [3.1.1] - 2026-11-18
 
 ### Fixed
