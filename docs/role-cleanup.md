@@ -23,14 +23,16 @@ Every cluster has the node replacements. App replacements only exist if the app 
 
 ## When a role is deleted
 
-The operator runs every `--role-cleanup-interval` (default 1 hour). It looks in every AWS account used by an `AWSCluster` on the management cluster, assuming the role of the cluster's `AWSClusterRoleIdentity`. It deletes a role only if **all** of the following hold:
+The operator runs every `--role-cleanup-interval` (default 1 hour). It looks in the AWS account of every `AWSClusterRoleIdentity` on the management cluster, assuming the identity's role. That includes identities no cluster uses any more, because that's where the roles of deleted clusters are left. If such an account can't be accessed, the operator logs it and skips it. It deletes a role only if **all** of the following hold:
 
 1. The role is tagged `capi-iam-controller/owned` and `sigs.k8s.io/cluster-api-provider-aws/cluster/<cluster>`, which the operator put on every role it created. It has no `crossplane-kind` tag, and its name is one of the names above for that cluster.
 2. No `AWSMachineTemplate`, `AWSMachinePool` or `KarpenterMachinePool` that isn't being deleted references it as instance profile.
 3. If the cluster still exists on the management cluster:
    - The cluster is on a release in which the operator no longer created this kind of role (v34 for node roles, v35 for app roles).
    - The replacement is in place. The Crossplane `Role` (`roles.iam.aws.upbound.io`) whose external name is the replacement must be Ready. For node roles it must exist. For app roles it must be Ready if it exists.
-4. AWS reports that the role wasn't used for at least `--role-min-unused-age` (default 30 days). A role that was never used must have been created at least that long ago. This also covers anything that uses the role outside CAPI and Crossplane.
+
+   If the cluster isn't on the management cluster, but the account has a role named `<cluster>-control-plane` or `<cluster>-worker`, the role is kept. Accounts can be shared between management clusters, so the cluster may run on another one, and the operator there handles its roles.
+4. AWS reports that the role wasn't used for at least `--role-min-unused-age` (default 30 days). A role that was never used must have been created at least that long ago. This also covers anything that uses the role outside CAPI and Crossplane. IAM in the AWS China regions doesn't report when a role was last used, so there the creation date is all the operator has.
 
 Instance profiles are found with `ListInstanceProfilesForRole`. The operator deletes only an instance profile named like the role, which is one it created. It removes the role from any other instance profile and keeps that profile.
 

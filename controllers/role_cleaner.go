@@ -236,6 +236,10 @@ type CleanupResult struct {
 type account struct {
 	roleARN string
 	region  string
+	// referenced is whether an AWSCluster on this management cluster uses
+	// the account. Accounts no cluster uses any more are cleaned up too,
+	// because that is where the roles of deleted clusters are left.
+	referenced bool
 }
 
 // clusterInfo is what we know about the clusters on this management cluster.
@@ -266,13 +270,15 @@ func (r *RoleCleaner) Run(ctx context.Context) (CleanupResult, error) {
 
 	var errs []error
 	for _, a := range accounts {
-		iamClient, err := r.IAMClientFactory(ctx, a.roleARN, a.region)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("creating IAM client for %s: %w", a.roleARN, err))
+		l := log.FromContext(ctx).WithValues("identity", a.roleARN)
+		err := r.cleanIdentityAccount(log.IntoContext(ctx, l), a, info, &result)
+		if err != nil && !a.referenced {
+			// An identity no cluster uses may point to an account we can
+			// no longer access. That is not worth failing the run.
+			l.Info("skipping account of an identity no cluster uses", "error", err.Error())
 			continue
 		}
-		l := log.FromContext(ctx).WithValues("identity", a.roleARN)
-		if err := r.cleanAccount(log.IntoContext(ctx, l), iamClient, a, info, &result); err != nil {
+		if err != nil {
 			errs = append(errs, fmt.Errorf("account of %s: %w", a.roleARN, err))
 		}
 	}
@@ -280,8 +286,10 @@ func (r *RoleCleaner) Run(ctx context.Context) (CleanupResult, error) {
 	return result, errors.Join(errs...)
 }
 
-// accounts returns one entry per AWSClusterRoleIdentity used by an AWSCluster
-// on this management cluster, with the region of one of its clusters.
+// accounts returns one entry per AWS account of the AWSClusterRoleIdentities
+// on this management cluster. Accounts used by an AWSCluster get the region of
+// one of their clusters, the others the region of any cluster on this
+// management cluster, which is enough to pick the AWS partition.
 func (r *RoleCleaner) accounts(ctx context.Context) ([]account, error) {
 	awsClusters, err := r.list(ctx, awsClusterGVK)
 	if err != nil {
@@ -313,7 +321,24 @@ func (r *RoleCleaner) accounts(ctx context.Context) ([]account, error) {
 			continue
 		}
 		seen[roleARN] = true
-		result = append(result, account{roleARN: roleARN, region: region})
+		result = append(result, account{roleARN: roleARN, region: region, referenced: true})
+	}
+
+	if len(result) == 0 {
+		return result, nil
+	}
+	defaultRegion := result[0].region
+	identities, err := r.list(ctx, awsClusterIdentityGVK)
+	if err != nil {
+		return nil, fmt.Errorf("listing AWSClusterRoleIdentities: %w", err)
+	}
+	for _, identity := range identities {
+		roleARN, _, _ := unstructured.NestedString(identity.Object, specField, "roleARN")
+		if roleARN == "" || seen[roleARN] {
+			continue
+		}
+		seen[roleARN] = true
+		result = append(result, account{roleARN: roleARN, region: defaultRegion})
 	}
 	return result, nil
 }
@@ -380,60 +405,77 @@ func isReady(o unstructured.Unstructured) bool {
 	return false
 }
 
+func (r *RoleCleaner) cleanIdentityAccount(ctx context.Context, a account, info clusterInfo, result *CleanupResult) error {
+	iamClient, err := r.IAMClientFactory(ctx, a.roleARN, a.region)
+	if err != nil {
+		return fmt.Errorf("creating IAM client: %w", err)
+	}
+	return r.cleanAccount(ctx, iamClient, a, info, result)
+}
+
 func (r *RoleCleaner) cleanAccount(ctx context.Context, iamClient IAMAPI, a account, info clusterInfo, result *CleanupResult) error {
 	logger := log.FromContext(ctx)
 
+	// All role names first: whether a role may be deleted can depend on the
+	// other roles in the account.
+	var names []string
+	accountRoles := map[string]bool{}
 	paginator := iam.NewListRolesPaginator(iamClient, &iam.ListRolesInput{})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
 			return fmt.Errorf("listing roles: %w", err)
 		}
-
 		for _, listed := range page.Roles {
 			name := aws.ToString(listed.RoleName)
-			if !mayBeOperatorRole(name) {
-				continue
-			}
-			out, err := iamClient.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
-			if isNoSuchEntity(err) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("getting role %q: %w", name, err)
-			}
-
-			id := fmt.Sprintf("%s/%s", accountID(a.roleARN), name)
-			kind, deletable, reason := r.isDeletable(out.Role, info)
-			if kind == nil {
-				continue
-			}
-			l := logger.WithValues("role", name, "kind", kind.name)
-			if !deletable {
-				l.Info("keeping role", "reason", reason)
-				result.Kept = append(result.Kept, id)
-				continue
-			}
-
-			if r.Mode != RoleCleanupDelete {
-				l.Info("would delete role (dry run)")
-				result.Deleted = append(result.Deleted, id)
-				continue
-			}
-			if err := deleteRole(ctx, iamClient, name); err != nil {
-				return fmt.Errorf("deleting role %q: %w", name, err)
-			}
-			l.Info("deleted role")
-			result.Deleted = append(result.Deleted, id)
+			names = append(names, name)
+			accountRoles[name] = true
 		}
+	}
+
+	for _, name := range names {
+		if !mayBeOperatorRole(name) {
+			continue
+		}
+		out, err := iamClient.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
+		if isNoSuchEntity(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("getting role %q: %w", name, err)
+		}
+
+		id := fmt.Sprintf("%s/%s", accountID(a.roleARN), name)
+		kind, deletable, reason := r.isDeletable(out.Role, info, accountRoles)
+		if kind == nil {
+			continue
+		}
+		l := logger.WithValues("role", name, "kind", kind.name)
+		if !deletable {
+			l.Info("keeping role", "reason", reason)
+			result.Kept = append(result.Kept, id)
+			continue
+		}
+
+		if r.Mode != RoleCleanupDelete {
+			l.Info("would delete role (dry run)")
+			result.Deleted = append(result.Deleted, id)
+			continue
+		}
+		if err := deleteRole(ctx, iamClient, name); err != nil {
+			return fmt.Errorf("deleting role %q: %w", name, err)
+		}
+		l.Info("deleted role")
+		result.Deleted = append(result.Deleted, id)
 	}
 	return nil
 }
 
 // isDeletable decides whether role is a role of this operator that is safe to
-// delete. kind is nil if the role is not one of this operator's roles at all.
-// Otherwise, if the role is not deletable, reason says why it is kept.
-func (r *RoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo) (kind *roleKind, deletable bool, reason string) {
+// delete. accountRoles are the names of all roles in its account. kind is nil
+// if the role is not one of this operator's roles at all. Otherwise, if the
+// role is not deletable, reason says why it is kept.
+func (r *RoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo, accountRoles map[string]bool) (kind *roleKind, deletable bool, reason string) {
 	name := aws.ToString(role.RoleName)
 
 	owned := false
@@ -486,6 +528,11 @@ func (r *RoleCleaner) isDeletable(role *iamtypes.Role, info clusterInfo) (kind *
 				return kind, false, fmt.Sprintf("replacement role %q is not Ready", replacement)
 			}
 		}
+	} else if accountRoles[cluster+"-control-plane"] || accountRoles[cluster+"-worker"] {
+		// Accounts can be shared between management clusters. The cluster
+		// is not on this one, but its Crossplane roles exist, so it may run
+		// on another one. Leave its roles to the operator there.
+		return kind, false, fmt.Sprintf("cluster %q is not on this management cluster, but its roles %q or %q exist; it may run on another management cluster", cluster, cluster+"-control-plane", cluster+"-worker")
 	}
 
 	now := time.Now

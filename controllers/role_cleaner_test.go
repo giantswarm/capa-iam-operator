@@ -23,7 +23,10 @@ import (
 )
 
 var _ = Describe("RoleCleaner", func() {
-	const accountID = "123456789012"
+	const (
+		accountID      = "123456789012"
+		otherAccountID = "210987654321"
+	)
 
 	var (
 		ctx       context.Context
@@ -301,6 +304,66 @@ var _ = Describe("RoleCleaner", func() {
 		})
 	})
 
+	Context("for an account no cluster uses any more", func() {
+		var (
+			unusedARN     string
+			unusedAccount *fakeIAM
+		)
+
+		BeforeEach(func() {
+			unusedARN = fmt.Sprintf("arn:aws:iam::%s:role/%s-unused", otherAccountID, cluster)
+			unusedAccount = newFakeIAM()
+			accounts[unusedARN] = unusedAccount
+			identity := &capa.AWSClusterRoleIdentity{
+				ObjectMeta: metav1.ObjectMeta{Name: cluster + "-unused"},
+				Spec: capa.AWSClusterRoleIdentitySpec{
+					AWSRoleSpec: capa.AWSRoleSpec{RoleArn: unusedARN},
+					SourceIdentityRef: &capa.AWSIdentityReference{
+						Kind: capa.ControllerIdentityKind,
+						Name: "default",
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, identity)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(context.Background(), identity)).To(Succeed()) })
+		})
+
+		It("deletes the roles of deleted clusters there too", func() {
+			cp := "control-plane-" + cluster
+			unusedAccount.addRole(cp, ownedTags(cluster), daysAgo(400), daysAgo(200))
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Deleted).To(ConsistOf(otherAccountID + "/" + cp))
+			Expect(unusedAccount.roleNames()).To(BeEmpty())
+		})
+
+		It("skips the account without failing when it cannot be accessed", func() {
+			unusedAccount.listErr = fmt.Errorf("AccessDenied")
+			cp := "control-plane-" + cluster
+			addUnusedRole(cp, cluster)
+
+			result, err := cleaner.Run(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Deleted).To(ConsistOf(id(cp)))
+		})
+	})
+
+	It("keeps the roles of a cluster that is not on this management cluster when its Crossplane roles exist in the account", func() {
+		// The account is shared with another management cluster that runs
+		// the cluster.
+		cp := "control-plane-" + cluster
+		certManager := cluster + "-CertManager-Role"
+		addUnusedRole(cp, cluster)
+		addUnusedRole(certManager, cluster)
+		account.addRole(cluster+"-control-plane", nil, daysAgo(100), daysAgo(1))
+
+		result, err := cleaner.Run(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.Deleted).To(BeEmpty())
+		Expect(result.Kept).To(ConsistOf(id(cp), id(certManager)))
+	})
+
 	It("ignores roles that were not created by this operator", func() {
 		unowned := "control-plane-" + cluster + "x"
 		crossplane := "nodes-pool1-" + cluster
@@ -330,6 +393,8 @@ type fakeIAM struct {
 	inline              map[string][]string // role name -> policy names
 	deletedProfiles     []string
 	removedFromProfiles []string
+	// listErr, if set, is returned by ListRoles.
+	listErr error
 }
 
 func newFakeIAM() *fakeIAM {
@@ -367,6 +432,9 @@ func noSuchEntity(name string) error {
 func (f *fakeIAM) ListRoles(_ context.Context, _ *iam.ListRolesInput, _ ...func(*iam.Options)) (*iam.ListRolesOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	out := &iam.ListRolesOutput{}
 	for _, r := range f.roles {
 		// Like the real API, ListRoles returns neither tags nor last usage.
