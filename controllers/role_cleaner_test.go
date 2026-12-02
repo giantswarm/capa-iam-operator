@@ -19,7 +19,7 @@ import (
 	capa "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
 	capi "sigs.k8s.io/cluster-api/api/v1beta1"
 
-	"github.com/giantswarm/capa-iam-operator/v3/controllers"
+	"github.com/giantswarm/capa-iam-operator/v4/controllers"
 )
 
 var _ = Describe("RoleCleaner", func() {

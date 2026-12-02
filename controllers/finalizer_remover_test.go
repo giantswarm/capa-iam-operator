@@ -13,7 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	"github.com/giantswarm/capa-iam-operator/v3/controllers"
+	"github.com/giantswarm/capa-iam-operator/v4/controllers"
 )
 
 var _ = Describe("FinalizerRemover", func() {

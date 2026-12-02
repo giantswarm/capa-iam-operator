@@ -39,7 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	"github.com/giantswarm/capa-iam-operator/v3/controllers"
+	"github.com/giantswarm/capa-iam-operator/v4/controllers"
 )
 
 var (
