@@ -3,6 +3,11 @@ aws:
   secretAccessKey: secretkey
   region: region
 
+# What to do with the IAM roles earlier versions of the operator created (node
+# roles and app IRSA roles, see docs/role-cleanup.md): off, dry-run (only log
+# them) or delete.
+roleCleanup: dry-run
+
 image:
   name: "giantswarm/capa-iam-operator"
   tag: ""

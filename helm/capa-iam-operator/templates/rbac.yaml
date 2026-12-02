@@ -50,6 +50,13 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - iam.aws.upbound.io
+  resources:
+  - roles
+  verbs:
+  - get
+  - list
+- apiGroups:
     - ""
   resources:
     - configmaps

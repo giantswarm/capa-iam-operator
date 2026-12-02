@@ -79,6 +79,14 @@
                 }
             }
         },
+        "roleCleanup": {
+            "type": "string",
+            "enum": [
+                "off",
+                "dry-run",
+                "delete"
+            ]
+        },
         "securityContext": {
             "type": "object",
             "properties": {
