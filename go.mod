@@ -1,4 +1,4 @@
-module github.com/giantswarm/capa-iam-operator/v3
+module github.com/giantswarm/capa-iam-operator/v4
 
 go 1.26.0
 

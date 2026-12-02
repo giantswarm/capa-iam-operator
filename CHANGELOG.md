@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-02
+
 ### Added
 
 - Delete the IAM roles earlier versions created, with their instance profiles and policies: the node roles (`control-plane-<cluster>`, `nodes-<pool>-<cluster>`, bastion) and the app IRSA roles (`<cluster>-Route53Manager-Role`, `-irsa-role`, `-CertManager-Role`, `-ALBController-Role`, `-ebs-csi-driver-role`, `-efs-csi-driver-role`, `-cluster-autoscaler-role`). A role is only deleted if it is tagged as owned by the operator and by its cluster, no machine template or pool references it, AWS reports it unused for at least `--role-min-unused-age` (default 30 days), and, if its cluster still exists, the cluster is on a release that no longer used the role and the Crossplane replacement role is Ready. It looks in the accounts of all `AWSClusterRoleIdentity` objects, including ones no cluster uses any more, and keeps the roles of a cluster that isn't on the management cluster if the account has its Crossplane roles, because it may run on another management cluster. The chart value `roleCleanup` (`dry-run` by default, `delete` or `off`) controls whether roles are only logged or deleted. See `docs/role-cleanup.md`.
@@ -448,7 +450,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement `AWSMachineTemplate` reconciler.
 - Implement `AWSMachinePool` reconciler.
 
-[Unreleased]: https://github.com/giantswarm/capa-iam-operator/compare/v3.1.1...HEAD
+[Unreleased]: https://github.com/giantswarm/capa-iam-operator/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/giantswarm/capa-iam-operator/compare/v3.1.1...v4.0.0
 [3.1.1]: https://github.com/giantswarm/capa-iam-operator/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/giantswarm/capa-iam-operator/compare/v3.1.0-rc.1...v3.1.0
 [3.1.0-rc.1]: https://github.com/giantswarm/capa-iam-operator/compare/v3.0.0...v3.1.0-rc.1
